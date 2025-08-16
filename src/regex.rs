@@ -1,5 +1,6 @@
 use fancy_regex::Regex;
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 use crate::{get_max_entry, Loadable, Saveable, Trainable};
@@ -57,7 +58,7 @@ pub enum AllowedSpecial {
     Set(HashSet<String>),
 }
 
-pub trait RegexTokenizerTrait: Tokenizer {
+pub trait RegexTokenizerTrait: Tokenizer where Self: Sync {
     fn encode_chunk_inner(&self, text_bytes: &[u8]) -> Vec<Token> {
         let merges = self.merges();
         let mut ids: Vec<Token> = text_bytes.iter().map(|&b| b as Token).collect();
@@ -212,15 +213,16 @@ pub trait RegexTokenizerTrait: Tokenizer {
             special_chunks.push(remaining);
         }
 
-        let mut ids = Vec::new();
-        for part in special_chunks {
-            if let Some(&idx) = special.get(part) {
-                ids.push(idx);
-            } else {
-                ids.extend(self.encode_ordinary(part));
-            }
-        }
-        ids
+        special_chunks.par_iter()
+            .map(|part| match special.get(*part) {
+                Some(&idx) => vec![idx],
+                None => self.encode_ordinary(*part)
+            })
+            .fold(|| Vec::new(), |mut v, mut v1| {v.append(&mut v1); v}) // Fold first to merge vectors in parallel
+            .collect::<Vec<Vec<i32>>>()
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -347,10 +349,25 @@ impl Trainable for RegexTokenizerStruct {
 
         for i in 0..num_merges {
             // Count the number of times every consecutive pair appears
-            let mut stats = IndexMap::new();
-            for chunk_ids in &ids {
-                update_stats(chunk_ids, &mut stats);
-            }
+            let reduce_maps = |mut m1: IndexMap<_, _>, m2| {
+                for (k, v) in m2 {
+                    *m1.entry(k).or_insert(0) += v;
+                }
+                m1
+            };
+
+            let stats = ids.par_chunks(1_000_000)
+                .map(|ids| {
+                    let mut stats = IndexMap::new();
+                    for chunk_ids in ids {
+                        update_stats(chunk_ids, &mut stats);
+                    }
+                    stats
+                }).fold(|| IndexMap::new(), reduce_maps)
+                .collect::<Vec<IndexMap<_, _>>>()
+                .into_iter()
+                .reduce(reduce_maps)
+                .unwrap();
 
             // Find the pair with the highest count
             let pair = get_max_entry(&stats).unwrap().0;
@@ -359,9 +376,8 @@ impl Trainable for RegexTokenizerStruct {
             let idx = 256 + i;
 
             // Replace all occurrences of pair in ids with idx
-            ids = ids
-                .iter()
-                .map(|chunk_ids| merge(chunk_ids, *pair, idx))
+            ids = ids.into_par_iter()
+                .map(|ids| merge(&ids, *pair, idx))
                 .collect();
 
             // Save the merge
